@@ -1,5 +1,7 @@
 """Behavioural tests for non-interactive MCP OAuth client credentials."""
 
+import asyncio
+
 import httpx
 import pytest
 
@@ -66,3 +68,69 @@ async def test_auth_flow_retries_once_with_a_fresh_token(monkeypatch):
     with pytest.raises(StopAsyncIteration):
         await flow.asend(httpx.Response(200, request=second))
     assert calls == [False, True]
+
+
+@pytest.mark.asyncio
+async def test_mcp_server_http_path_builds_client_credentials_auth(monkeypatch):
+    """The transport seam must inject client credentials into the SDK client."""
+    import tools.mcp_client_credentials as credentials
+    import tools.mcp_tool as mcp_tool
+
+    sentinel = RuntimeError("client-credentials-builder-called")
+    calls = []
+
+    def fake_builder(server_name, config):
+        calls.append((server_name, config))
+        raise sentinel
+
+    monkeypatch.setattr(credentials, "build_client_credentials_auth", fake_builder)
+
+    task = mcp_tool.MCPServerTask("gbrain")
+    task._auth_type = "client_credentials"
+    config = {
+        "url": "https://brain.example/mcp",
+        "client_credentials": {
+            "token_url": "https://brain.example/oauth/token",
+            "client_id": "agent",
+            "client_secret": "secret",
+        },
+    }
+
+    with pytest.raises(RuntimeError, match="client-credentials-builder-called") as exc:
+        await task._run_http(config)
+
+    assert exc.value is sentinel
+    assert calls == [("gbrain", config["client_credentials"])]
+
+
+def test_run_skips_unauthenticated_preflight_for_client_credentials(monkeypatch):
+    """A protected MCP endpoint must authenticate before its first request."""
+    import tools.mcp_tool as mcp_tool
+
+    preflight_calls = []
+
+    async def fake_preflight(self, url, **kwargs):
+        preflight_calls.append(url)
+
+    async def fake_run_http(self, config):
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(mcp_tool, "_validate_remote_mcp_url", lambda name, url: None)
+    monkeypatch.setattr(mcp_tool.MCPServerTask, "_preflight_content_type", fake_preflight)
+    monkeypatch.setattr(mcp_tool.MCPServerTask, "_run_http", fake_run_http)
+
+    async def run_task():
+        task = mcp_tool.MCPServerTask("gbrain")
+        with pytest.raises(asyncio.CancelledError):
+            await task.run({
+                "url": "https://brain.example/mcp",
+                "auth": "client_credentials",
+                "client_credentials": {
+                    "token_url": "https://brain.example/oauth/token",
+                    "client_id": "agent",
+                    "client_secret": "secret",
+                },
+            })
+
+    asyncio.run(run_task())
+    assert preflight_calls == []
