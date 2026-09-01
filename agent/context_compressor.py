@@ -71,21 +71,6 @@ _SUMMARY_MISSING_CREDENTIAL_MARKERS: tuple[str, ...] = (
     "no api key found",
 )
 
-_HYGIENE_IDLE_TIMEOUT_MARKERS: tuple[str, ...] = (
-    "session hygiene compression timed out",
-)
-
-
-def _is_hygiene_idle_timeout_error(error: object) -> bool:
-    """Return True when the durable cooldown came from a hygiene watchdog timeout.
-
-    That persist is intentional for the pre-agent hygiene pass (#74136) but
-    must not block the in-conversation compressor (#86972).
-    """
-    text = str(error or "").strip().casefold()
-    return any(marker in text for marker in _HYGIENE_IDLE_TIMEOUT_MARKERS)
-
-
 def _is_summary_access_or_quota_error(exc: Exception) -> bool:
     """Return True for non-retryable summary auth, permission, or quota errors."""
 
@@ -2761,18 +2746,6 @@ class ContextCompressor(ContextEngine):
                 self._last_summary_error = None
             return None
 
-        # Hygiene idle-watchdog timeouts persist the same column so the
-        # pre-agent pass can skip (#74136), but they are not evidence of a
-        # 429/aux-model fault. The in-conversation compressor has its own
-        # budget and must still be allowed to run (#86972).
-        if _is_hygiene_idle_timeout_error(state.get("error")):
-            # A later hygiene write can overwrite a previous aux-model row
-            # on the shared column. Drop any in-memory cooldown so the
-            # in-agent compressor is not still blocked after this refresh.
-            self._summary_failure_cooldown_until = 0.0
-            self._last_summary_error = None
-            return None
-
         self._summary_failure_cooldown_until = now_mono + remaining_seconds
         self._last_summary_error = state.get("error")
         self._cooldown_persist_failed = False
@@ -2866,6 +2839,19 @@ class ContextCompressor(ContextEngine):
             logger.debug("compression failure cooldown clear failed: %s", exc)
         except Exception as exc:
             logger.debug("compression failure cooldown clear failed (non-sqlite): %s", exc)
+
+    def _raise_if_compression_cancelled(self) -> None:
+        """Abort before another auxiliary request after host cancellation."""
+        cancelled_check = getattr(self, "_compression_cancelled_check", None)
+        if not callable(cancelled_check):
+            return
+        try:
+            cancelled = bool(cancelled_check())
+        except Exception:
+            logger.debug("compression cancellation check failed", exc_info=True)
+            return
+        if cancelled:
+            raise AuxiliaryExplicitCancellation()
 
     def update_model(
         self,
@@ -4520,10 +4506,10 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
 
         Splits the region into ``_LEAN_DIGEST_CHUNK_CHARS`` chunks (capped at
         ``_LEAN_DIGEST_MAX_CHUNKS`` — beyond that, earliest chunks are merged
-        coarser) and digests each with the compression LLM. Any chunk failure
-        degrades to a placeholder naming the message range; the whole call
-        never raises. Chunks run sequentially on the same transport as the
-        main summary.
+        coarser) and digests each with the compression LLM. Ordinary chunk
+        failures degrade to a placeholder naming the message range. Chunks run
+        sequentially on the same transport as the main summary; explicit host
+        cancellation is the only failure that propagates immediately.
         """
         text = _serialize_turns_for_digest(
             turns, getattr(self, "_lean_pristine_tools", None),
@@ -4537,6 +4523,7 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
             n_chunks = _LEAN_DIGEST_MAX_CHUNKS
         digests: list[str] = []
         for ci in range(n_chunks):
+            self._raise_if_compression_cancelled()
             segment = text[ci * chunk_size:(ci + 1) * chunk_size]
             if not segment.strip():
                 continue
@@ -4551,6 +4538,7 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
                     task="compression",
                     max_tokens=_LEAN_DIGEST_MAX_TOKENS,
                 )
+                self._raise_if_compression_cancelled()
                 body = (
                     resp.choices[0].message.content
                     if hasattr(resp, "choices") else str(resp)
@@ -4686,6 +4674,7 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         the middle turns without a summary rather than inject a useless
         placeholder.
         """
+        self._raise_if_compression_cancelled()
         now = time.monotonic()
         if now < self._summary_failure_cooldown_until:
             logger.debug(
@@ -5017,8 +5006,10 @@ This compaction should PRIORITISE preserving all information related to the focu
             # retry (_generate_summary recursion) re-enters harmlessly.
             _aux_call_start = time.monotonic()
             try:
+                self._raise_if_compression_cancelled()
                 with aux_interrupt_protection():
                     response = call_llm(**call_kwargs)
+                self._raise_if_compression_cancelled()
             finally:
                 self._record_aux_compression_call(
                     prompt_messages=call_kwargs["messages"],

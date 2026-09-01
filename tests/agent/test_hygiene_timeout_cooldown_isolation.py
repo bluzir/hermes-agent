@@ -1,4 +1,4 @@
-"""Hygiene idle-timeout cooldowns must not block the in-agent compressor."""
+"""Hygiene timeouts suppress duplicate in-agent compression attempts."""
 
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ def _bound_compressor(db: SessionDB, session_id: str) -> ContextCompressor:
     return compressor
 
 
-def test_hygiene_idle_timeout_does_not_block_in_agent_compressor(tmp_path: Path):
+def test_hygiene_idle_timeout_blocks_same_in_agent_compressor(tmp_path: Path):
     db = SessionDB(db_path=tmp_path / "state.db")
     session_id = "hyg-timeout-sid"
     db.create_session(session_id, source="telegram")
@@ -44,8 +44,11 @@ def test_hygiene_idle_timeout_does_not_block_in_agent_compressor(tmp_path: Path)
 
     # Hygiene still sees the durable row so the pre-agent pass can skip.
     assert db.get_compression_failure_cooldown(session_id) is not None
-    # The in-conversation compressor must not inherit that watchdog timeout.
-    assert compressor.get_active_compression_failure_cooldown() is None
+    # The in-conversation path must honor the same provider-health signal;
+    # retrying immediately caused repeated full-budget waits in one turn.
+    state = compressor.get_active_compression_failure_cooldown()
+    assert state is not None
+    assert state["error"] == _HYGIENE_TIMEOUT_ERROR
     db.close()
 
 
@@ -67,8 +70,8 @@ def test_aux_model_fault_cooldown_still_blocks_in_agent_compressor(tmp_path: Pat
     db.close()
 
 
-def test_hygiene_row_clears_stale_in_memory_aux_cooldown(tmp_path: Path):
-    """A later hygiene overwrite must not leave the in-memory aux cooldown armed."""
+def test_hygiene_row_replaces_stale_in_memory_aux_cooldown(tmp_path: Path):
+    """A later hygiene timeout remains an active shared compression cooldown."""
     db = SessionDB(db_path=tmp_path / "state.db")
     session_id = "hyg-overwrite-sid"
     db.create_session(session_id, source="telegram")
@@ -89,6 +92,8 @@ def test_hygiene_row_clears_stale_in_memory_aux_cooldown(tmp_path: Path):
         _HYGIENE_TIMEOUT_ERROR,
     )
 
-    assert compressor.get_active_compression_failure_cooldown(refresh=True) is None
-    assert compressor.get_active_compression_failure_cooldown() is None
+    refreshed = compressor.get_active_compression_failure_cooldown(refresh=True)
+    assert refreshed is not None
+    assert refreshed["error"] == _HYGIENE_TIMEOUT_ERROR
+    assert compressor.get_active_compression_failure_cooldown() is not None
     db.close()

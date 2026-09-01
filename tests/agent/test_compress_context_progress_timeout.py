@@ -10,12 +10,15 @@ from __future__ import annotations
 
 import threading
 import time
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 
 from agent.conversation_compression import (
     CompressionCommitFence,
+    _restore_compressor_attempt_state,
+    compression_wait_slice,
     resolve_context_compression_timeouts,
     run_compress_context_with_progress_timeout,
 )
@@ -24,15 +27,23 @@ from agent.conversation_compression import (
 class TestResolveContextCompressionTimeouts:
     def test_defaults_when_empty_cfg(self):
         idle, ceiling = resolve_context_compression_timeouts({})
-        assert idle == 120.0
-        assert ceiling == 600.0
+        assert idle == 60.0
+        assert ceiling == 180.0
+
+        from hermes_cli.config_defaults import DEFAULT_CONFIG
+
+        compression = DEFAULT_CONFIG["compression"]
+        assert compression["context_timeout_seconds"] == idle
+        assert compression["context_total_ceiling_seconds"] == ceiling
+        assert compression["hygiene_timeout_seconds"] == 30
+        assert compression["hygiene_total_ceiling_seconds"] == 120
 
     def test_zero_idle_disables_wrapper(self):
         idle, ceiling = resolve_context_compression_timeouts(
             {"context_timeout_seconds": 0}
         )
         assert idle == 0.0
-        assert ceiling == 600.0
+        assert ceiling == 180.0
 
     def test_ceiling_clamped_to_idle(self):
         idle, ceiling = resolve_context_compression_timeouts(
@@ -46,6 +57,50 @@ class TestResolveContextCompressionTimeouts:
 
 
 class TestRunCompressContextWithProgressTimeout:
+    def test_timeout_rollback_preserves_newer_host_cooldown(self):
+        compressor = SimpleNamespace(
+            _previous_summary="before",
+            _summary_failure_cooldown_until=999.0,
+            _last_summary_error="host timeout",
+            _cooldown_persist_failed=False,
+            _consecutive_timeout_failures=2,
+        )
+        snapshot = {
+            "_previous_summary": "before",
+            "_summary_failure_cooldown_until": 0.0,
+            "_last_summary_error": None,
+            "_cooldown_persist_failed": False,
+            "_consecutive_timeout_failures": 0,
+        }
+
+        _restore_compressor_attempt_state(
+            compressor,
+            snapshot,
+            preserve_timeout_failure=True,
+        )
+
+        assert compressor._summary_failure_cooldown_until == 999.0
+        assert compressor._last_summary_error == "host timeout"
+        assert compressor._consecutive_timeout_failures == 2
+
+    def test_wait_slice_never_exceeds_remaining_total_ceiling(self, monkeypatch):
+        from agent import conversation_compression as mod
+
+        fence = CompressionCommitFence()
+        fence._last_progress = 99.9
+        monkeypatch.setattr(mod.time, "monotonic", lambda: 100.0)
+
+        wait_slice, waited, idle = compression_wait_slice(
+            fence,
+            wait_started=90.5,
+            idle_timeout_seconds=5.0,
+            total_ceiling_seconds=10.0,
+        )
+
+        assert waited == pytest.approx(9.5)
+        assert idle == pytest.approx(0.1)
+        assert wait_slice == pytest.approx(0.5)
+
     def test_silent_worker_times_out_and_preserves_messages(self):
         original = [{"role": "user", "content": "keep-me"}]
         started = threading.Event()
@@ -369,6 +424,7 @@ class TestCompressContextForwarderOwnsTimeout:
 
         agent = object.__new__(AIAgent)
         agent.session_id = "s1"
+        agent._current_turn_id = "turn-1"
         agent._cached_system_prompt = "sys"
         agent._emit_warning = MagicMock()
         agent._touch_activity = MagicMock()
@@ -418,11 +474,17 @@ class TestCompressContextForwarderOwnsTimeout:
         out_msgs, out_prompt = AIAgent._compress_context(
             agent, original, "sys"
         )
+        second_msgs, second_prompt = AIAgent._compress_context(
+            agent, original, "sys"
+        )
         hang.set()
 
         assert out_msgs is original
         assert out_prompt == "sys"
         assert calls["n"] == 1
+        assert second_msgs is original
+        assert second_prompt == "sys"
+        assert agent._compression_timeout_turn_id == "turn-1"
         agent._emit_warning.assert_called_once()
         assert agent.context_compressor._consecutive_timeout_failures == 1
         agent.context_compressor._record_compression_failure_cooldown.assert_called_once()

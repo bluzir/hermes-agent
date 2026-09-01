@@ -8021,6 +8021,37 @@ class AIAgent:
         auto-compress abort.  Auto-compress callers use the default
         ``force=False``.
         """
+        # A host timeout is already evidence that compression cannot finish
+        # within this turn's latency budget. Multiple preflight/loop call sites
+        # may otherwise retry immediately and burn the same deadline again.
+        # The turn id changes on every run_conversation invocation, so this
+        # latch resets naturally on the next user turn; manual /compress may
+        # still override it with force=True.
+        current_turn_id = getattr(self, "_current_turn_id", "") or ""
+        if (
+            not force
+            and current_turn_id
+            and getattr(self, "_compression_timeout_turn_id", None)
+            == current_turn_id
+        ):
+            logger.info(
+                "Skipping repeated automatic compression after a timeout in "
+                "the same turn (turn_id=%s)",
+                current_turn_id,
+            )
+            cached = getattr(self, "_cached_system_prompt", None)
+            if cached:
+                return messages, cached
+            try:
+                return messages, self._build_system_prompt(system_message)
+            except Exception:
+                logger.debug(
+                    "same-turn compression skip prompt rebuild failed; using "
+                    "raw system_message",
+                    exc_info=True,
+                )
+                return messages, system_message or ""
+
         from agent.conversation_compression import (
             CompressionCommitFence,
             compress_context,
@@ -8135,6 +8166,8 @@ class AIAgent:
                     return system_message or ""
 
             def _on_timeout(idle, waited, since_progress):
+                if current_turn_id:
+                    self._compression_timeout_turn_id = current_turn_id
                 logger.warning(
                     "Context compression made no progress for %.1fs "
                     "(total wait %.1fs, ceiling %.1fs); continuing without "

@@ -15,6 +15,7 @@ from agent.context_compressor import (
     _summarize_tool_result,
     _is_summary_access_or_quota_error,
 )
+from agent.auxiliary_client import AuxiliaryExplicitCancellation
 from hermes_state import SessionDB
 
 
@@ -40,6 +41,29 @@ def compressor():
         # fixture returns a fully-initialized compressor.
         _ = c.context_length
         return c
+
+
+def test_chunk_digests_stop_after_host_cancellation(compressor, monkeypatch):
+    """A timed-out compaction must not keep dispatching digest requests."""
+    cancelled = {"value": False}
+    calls = []
+
+    def fake_call_llm(**kwargs):
+        calls.append(kwargs)
+        cancelled["value"] = True
+        return MagicMock(
+            choices=[MagicMock(message=MagicMock(content="first digest"))]
+        )
+
+    monkeypatch.setattr("agent.auxiliary_client.call_llm", fake_call_llm)
+    compressor._compression_cancelled_check = lambda: cancelled["value"]
+
+    with pytest.raises(AuxiliaryExplicitCancellation):
+        compressor._build_chunk_digests(
+            [{"role": "tool", "content": "x" * 150_000}]
+        )
+
+    assert len(calls) == 1
 
 
 class TestSummarizeToolResultWebExtract:

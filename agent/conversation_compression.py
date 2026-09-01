@@ -335,6 +335,7 @@ def _restore_compressor_attempt_state(
     *,
     durable_cooldown_authoritative: Optional[bool] = None,
     durable_cooldown_state: Optional[dict[str, Any]] = None,
+    preserve_timeout_failure: bool = False,
 ) -> None:
     """Restore the safe per-attempt snapshot after a pre-commit hard cancel."""
     # A successful summary clears the durable cooldown before the outer commit
@@ -343,7 +344,8 @@ def _restore_compressor_attempt_state(
     # durable state and intentionally unpersisted local cooldowns are never
     # converted into destructive DB writes during cancellation.
     if (
-        "_summary_failure_cooldown_until" in snapshot
+        not preserve_timeout_failure
+        and "_summary_failure_cooldown_until" in snapshot
         and durable_cooldown_authoritative is not False
         and (
             durable_cooldown_authoritative is True
@@ -407,6 +409,15 @@ def _restore_compressor_attempt_state(
                         exc_info=True,
                     )
     restored = copy.deepcopy(snapshot)
+    if preserve_timeout_failure:
+        # A host timeout records a new cooldown while the detached worker is
+        # still unwinding. Restoring the worker's pre-attempt snapshot must not
+        # erase that newer failure state (in memory or in SessionDB).
+        for name in (
+            *_COMPRESSOR_COOLDOWN_STATE_FIELDS,
+            "_consecutive_timeout_failures",
+        ):
+            restored.pop(name, None)
     for name, value in restored.items():
         setattr(compressor, name, value)
 
@@ -482,6 +493,7 @@ class CompressionCommitFence:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._cancelled = False
+        self._cancel_reason: Optional[str] = None
         self._commit_started = False
         # Lock-free commit-phase marker (#76354 review F1). ``begin_commit``
         # RETAINS ``self._lock`` until ``finish_commit``, so any host-side
@@ -528,7 +540,9 @@ class CompressionCommitFence:
         """Seconds since the worker last reported forward progress."""
         return max(0.0, time.monotonic() - self._last_progress)
 
-    def cancel_before_commit(self, cancel_event: Any = None) -> bool:
+    def cancel_before_commit(
+        self, cancel_event: Any = None, *, reason: str = "explicit"
+    ) -> bool:
         """Cancel a pending commit, or wait for an active commit to finish.
 
         Returns ``True`` when cancellation won before the commit boundary.
@@ -541,11 +555,15 @@ class CompressionCommitFence:
                     cancel_event.set()
                 return False
             self._cancelled = True
+            if self._cancel_reason is None:
+                self._cancel_reason = reason
             if cancel_event is not None:
                 cancel_event.set()
             return True
 
-    def try_cancel_before_commit(self) -> Optional[bool]:
+    def try_cancel_before_commit(
+        self, *, reason: str = "explicit"
+    ) -> Optional[bool]:
         """Non-blocking form of :meth:`cancel_before_commit`.
 
         Returns ``None`` while an active commit owns the fence, allowing an
@@ -557,6 +575,8 @@ class CompressionCommitFence:
             if self._commit_started:
                 return False
             self._cancelled = True
+            if self._cancel_reason is None:
+                self._cancel_reason = reason
             return True
         finally:
             self._lock.release()
@@ -615,6 +635,11 @@ class CompressionCommitFence:
         """True after cancellation won before the commit boundary."""
         return self._cancelled or self._admission_revoked
 
+    @property
+    def cancellation_reason(self) -> Optional[str]:
+        """Reason the host revoked this attempt before commit, if any."""
+        return self._cancel_reason
+
     def revoke_commit_admission(self) -> None:
         """Revoke FUTURE commit admission without blocking on the fence lock.
 
@@ -646,6 +671,8 @@ class CompressionCommitFence:
           outer cleanup because the DB release is holder-qualified.
         """
         self._admission_revoked = True
+        if self._cancel_reason is None:
+            self._cancel_reason = "host_unwind"
         if self._lock.acquire(blocking=False):
             try:
                 self.release_cancelled_compression_lock()
@@ -719,8 +746,33 @@ class CompressionCommitFence:
 
 # Defaults for the in-agent (non-hygiene) progress-aware compress_context wrap.
 # Mirror hermes_cli.config.DEFAULT_CONFIG["compression"] keys of the same name.
-DEFAULT_CONTEXT_TIMEOUT_SECONDS = 120.0
-DEFAULT_CONTEXT_TOTAL_CEILING_SECONDS = 600.0
+DEFAULT_CONTEXT_TIMEOUT_SECONDS = 60.0
+DEFAULT_CONTEXT_TOTAL_CEILING_SECONDS = 180.0
+
+
+def compression_wait_slice(
+    fence: CompressionCommitFence,
+    *,
+    wait_started: float,
+    idle_timeout_seconds: float,
+    total_ceiling_seconds: float,
+) -> Tuple[float, float, float]:
+    """Return ``(slice, waited, idle)`` without exceeding the hard ceiling.
+
+    Sync in-agent compression and async gateway hygiene share this arithmetic.
+    In particular, progress near the ceiling may extend the inactivity window,
+    but never the absolute wall-clock budget.
+    """
+    waited = max(0.0, time.monotonic() - wait_started)
+    idle = fence.seconds_since_progress()
+    remaining_ceiling = max(0.0, float(total_ceiling_seconds) - waited)
+    if remaining_ceiling <= 0:
+        return 0.0, waited, idle
+    wait_slice = min(
+        max(float(idle_timeout_seconds) - idle, 0.005),
+        remaining_ceiling,
+    )
+    return wait_slice, waited, idle
 
 # Shared daemon pool for sync compress_context timeout wraps — analogous to
 # asyncio's default executor used by gateway session hygiene's
@@ -965,18 +1017,18 @@ def run_compress_context_with_progress_timeout(
     handled_exit = False
     try:
         while True:
-            waited = time.monotonic() - wait_started
-            remaining_ceiling = ceiling - waited
-            if remaining_ceiling <= 0:
+            wait_slice, waited, since_progress = compression_wait_slice(
+                fence,
+                wait_started=wait_started,
+                idle_timeout_seconds=idle,
+                total_ceiling_seconds=ceiling,
+            )
+            if wait_slice <= 0:
                 break
             # #76354 S3 analogue for this wait: charge the idle budget from
             # the LAST PROGRESS event, not from the start of this wait slice.
             # Waiting a full ``idle`` after progress that landed early in the
             # previous slice would allow silence to approach 2x the budget.
-            since_progress = fence.seconds_since_progress()
-            wait_slice = min(
-                max(idle - since_progress, 0.005), remaining_ceiling
-            )
             try:
                 result = future.result(timeout=wait_slice)
                 handled_exit = True
@@ -1010,7 +1062,7 @@ def run_compress_context_with_progress_timeout(
             if fence.commit_in_flight:
                 cancelled = False
                 break
-            cancelled = fence.try_cancel_before_commit()
+            cancelled = fence.try_cancel_before_commit(reason="timeout")
             if cancelled is None:
                 # Round-2 #5: the fence is only held transiently here (lock
                 # setup / cancel admission — an in-flight commit is caught by
@@ -2407,7 +2459,11 @@ def compress_context(
             )
             if not _codex_fence_entered:
                 _restore_compressor_attempt_state(
-                    agent.context_compressor, _compressor_attempt_snapshot
+                    agent.context_compressor,
+                    _compressor_attempt_snapshot,
+                    preserve_timeout_failure=(
+                        commit_fence.cancellation_reason == "timeout"
+                    ),
                 )
                 existing_prompt = getattr(agent, "_cached_system_prompt", None)
                 if not existing_prompt:
@@ -3139,17 +3195,26 @@ def compress_context(
         # check the compressor consults BEFORE clearing the failure cooldown;
         # removed in the finally below so it cannot leak into later attempts
         # (e.g. a manual /compress force-clear).
-        if commit_fence is not None:
-            try:
-                agent.context_compressor._compression_cancelled_check = (
-                    lambda: commit_fence.is_cancelled
-                )
-            except Exception:
-                pass
         # Incoming-message interrupts and active-turn redirects must not tear an
         # atomic summary in half (#23975). Explicit stop surfaces set a separate
         # Event atomically; never infer cause from the racy message fields.
         _hard_cancel_event = getattr(agent, "_hard_interrupt_requested", None)
+
+        def _compression_cancel_requested() -> bool:
+            return bool(
+                (commit_fence is not None and commit_fence.is_cancelled)
+                or (
+                    _hard_cancel_event is not None
+                    and _hard_cancel_event.is_set()
+                )
+            )
+
+        try:
+            agent.context_compressor._compression_cancelled_check = (
+                _compression_cancel_requested
+            )
+        except Exception:
+            pass
         try:
             # F6: never start expensive summary work for an already-cancelled
             # fence (a stale queued job admitted after host departure).
@@ -3162,23 +3227,19 @@ def compress_context(
                 compressed = messages
             else:
                 with aux_progress_hook(_progress_hook), aux_interrupt_protection(
-                    cancel_event=_hard_cancel_event
+                    cancel_check=_compression_cancel_requested
                 ):
                     compressed = compress_fn(messages, **compress_kwargs)
                     # Freeze a hard stop that arrived after the final provider
                     # attempt unwound but before this transaction can rotate
                     # session state.
-                    if (
-                        _hard_cancel_event is not None
-                        and _hard_cancel_event.is_set()
-                    ):
+                    if _compression_cancel_requested():
                         raise AuxiliaryExplicitCancellation()
         finally:
-            if commit_fence is not None:
-                try:
-                    agent.context_compressor._compression_cancelled_check = None
-                except Exception:
-                    pass
+            try:
+                agent.context_compressor._compression_cancelled_check = None
+            except Exception:
+                pass
     except AuxiliaryExplicitCancellation:
         try:
             _restore_compressor_attempt_state(
@@ -3186,6 +3247,10 @@ def compress_context(
                 _compressor_attempt_snapshot,
                 durable_cooldown_authoritative=_durable_cooldown_authoritative,
                 durable_cooldown_state=_durable_cooldown_state,
+                preserve_timeout_failure=(
+                    commit_fence is not None
+                    and commit_fence.cancellation_reason == "timeout"
+                ),
             )
         except BaseException as _rollback_exc:
             # Compensation failure must surface, but it must not strand the
@@ -3353,6 +3418,9 @@ def compress_context(
                     _compressor_attempt_snapshot,
                     durable_cooldown_authoritative=_durable_cooldown_authoritative,
                     durable_cooldown_state=_durable_cooldown_state,
+                    preserve_timeout_failure=(
+                        commit_fence.cancellation_reason == "timeout"
+                    ),
                 )
                 if (
                     messages_before_compression is not None

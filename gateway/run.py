@@ -19768,7 +19768,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             _hyg_compression_enabled = True
             _hyg_hard_msg_limit = 5000
             _hyg_timeout_seconds = 30.0
-            _hyg_total_ceiling_seconds = 600.0
+            _hyg_total_ceiling_seconds = 120.0
             _hyg_failure_cooldown_seconds = 300.0
             _hyg_config_context_length = None
             _hyg_provider = None
@@ -19991,7 +19991,10 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     _hyg_meta = self._thread_metadata_for_source(source, self._reply_anchor_for_event(event))
 
                     try:
-                        from agent.conversation_compression import CompressionCommitFence
+                        from agent.conversation_compression import (
+                            CompressionCommitFence,
+                            compression_wait_slice,
+                        )
                         from run_agent import AIAgent
 
                         _hyg_model, _hyg_runtime = self._resolve_session_agent_runtime(
@@ -20122,11 +20125,22 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                             # from the start of this wait slice —
                                             # otherwise silence can approach 2x
                                             # the configured timeout.
-                                            _slice = max(
-                                                _hyg_timeout_seconds
-                                                - _hyg_commit_fence.seconds_since_progress(),
-                                                0.005,
+                                            (
+                                                _slice,
+                                                _hyg_waited,
+                                                _idle,
+                                            ) = compression_wait_slice(
+                                                _hyg_commit_fence,
+                                                wait_started=_hyg_wait_started,
+                                                idle_timeout_seconds=(
+                                                    _hyg_timeout_seconds
+                                                ),
+                                                total_ceiling_seconds=(
+                                                    _hyg_total_ceiling_seconds
+                                                ),
                                             )
+                                            if _slice <= 0:
+                                                raise asyncio.TimeoutError
                                             try:
                                                 _compressed, _ = await asyncio.wait_for(
                                                     asyncio.shield(_hyg_future),
@@ -20162,7 +20176,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                                 _cancelled = False
                                                 break
                                             _cancelled = (
-                                                _hyg_commit_fence.try_cancel_before_commit()
+                                                _hyg_commit_fence.try_cancel_before_commit(
+                                                    reason="timeout"
+                                                )
                                             )
                                             if _cancelled is None:
                                                 # Round-2 #5: transient

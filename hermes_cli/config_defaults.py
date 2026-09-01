@@ -757,6 +757,13 @@ DEFAULT_CONFIG = {
         "max_line_length": 2000,
     },
 
+    # Persistence threshold for MCP tool results. The runtime already reads
+    # this block in tools/budget_config.py; declaring it in DEFAULT_CONFIG also
+    # makes the key valid for the native `hermes config set` interface.
+    "tool_budget": {
+        "mcp_result_size_chars": 50_000,
+    },
+
     # Tool loop guardrails nudge models when they repeat failed or
     # non-progressing tool calls. Soft warnings are always-on by default;
     # hard stops are opt-in so interactive CLI/TUI sessions keep flowing.
@@ -888,18 +895,18 @@ DEFAULT_CONFIG = {
                                       # this is an inactivity budget: a slow model still
                                       # producing tokens keeps extending the wait; only a
                                       # silent/hung call is cut off.
-        "hygiene_total_ceiling_seconds": 600,  # absolute cap on the hygiene compression wait even
+        "hygiene_total_ceiling_seconds": 120,  # absolute cap on the hygiene compression wait even
                                       # while tokens are still moving — bounds a degenerate
                                       # trickle stream. Clamped to >= hygiene_timeout_seconds.
         "hygiene_failure_cooldown_seconds": 300,  # skip repeated failed hygiene attempts for this session
-        "context_timeout_seconds": 120,  # inactivity budget for in-agent compress_context
+        "context_timeout_seconds": 60,  # inactivity budget for in-agent compress_context
                                       # (conversation loop, /compress, preflight, etc.).
                                       # Same progress-aware semantics as hygiene_timeout_seconds:
                                       # streamed summary tokens extend the wait; only a silent
                                       # worker is cut off. 0 = disable the owned wrapper
                                       # (callers that already pass commit_fence, e.g. gateway
                                       # hygiene, never use this path).
-        "context_total_ceiling_seconds": 600,  # absolute cap on the *pre-commit*
+        "context_total_ceiling_seconds": 180,  # absolute cap on the *pre-commit*
                                       # in-agent compress_context wait (summary /
                                       # stream phase) even while tokens are still
                                       # moving. Clamped to >= context_timeout_seconds
