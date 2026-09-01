@@ -8,6 +8,11 @@ LABEL org.opencontainers.image.base.name="docker.io/nousresearch/hermes-agent:v2
       ai.kuklev.hermes.fleet-runtime="true"
 
 COPY plugins/platforms/telegram/adapter.py /opt/hermes/plugins/platforms/telegram/adapter.py
+COPY agent/context_compressor.py /opt/hermes/agent/context_compressor.py
+COPY agent/conversation_compression.py /opt/hermes/agent/conversation_compression.py
+COPY gateway/run.py /opt/hermes/gateway/run.py
+COPY hermes_cli/config_defaults.py /opt/hermes/hermes_cli/config_defaults.py
+COPY run_agent.py /opt/hermes/run_agent.py
 COPY tools/browser_tool.py /opt/hermes/tools/browser_tool.py
 COPY tools/code_execution_tool.py /opt/hermes/tools/code_execution_tool.py
 COPY tools/environments/docker.py /opt/hermes/tools/environments/docker.py
@@ -21,6 +26,11 @@ COPY tools/transcription_tools.py /opt/hermes/tools/transcription_tools.py
 RUN test -n "${HERMES_FLEET_REVISION}" \
     && /opt/hermes/.venv/bin/python -m py_compile \
         /opt/hermes/plugins/platforms/telegram/adapter.py \
+        /opt/hermes/agent/context_compressor.py \
+        /opt/hermes/agent/conversation_compression.py \
+        /opt/hermes/gateway/run.py \
+        /opt/hermes/hermes_cli/config_defaults.py \
+        /opt/hermes/run_agent.py \
         /opt/hermes/tools/browser_tool.py \
         /opt/hermes/tools/code_execution_tool.py \
         /opt/hermes/tools/environments/docker.py \
