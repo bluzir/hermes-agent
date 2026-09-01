@@ -4,6 +4,8 @@ ARG HERMES_FLEET_REVISION
 
 LABEL org.opencontainers.image.base.name="docker.io/nousresearch/hermes-agent:v2026.8.27" \
       org.opencontainers.image.base.digest="sha256:e0df6adebddf29b91112aefc999d4aaf6846c9eb544faca5672a16a13590ff79" \
+      org.opencontainers.image.source="https://github.com/bluzir/hermes-agent" \
+      org.opencontainers.image.version="0.20.6" \
       org.opencontainers.image.revision="${HERMES_FLEET_REVISION}" \
       ai.kuklev.hermes.fleet-runtime="true"
 
