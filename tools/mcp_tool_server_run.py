@@ -186,7 +186,7 @@ class MCPServerRunMixin:
             # web-app root returns HTML and would hang the SDK for connect_timeout. Skipped once
             # _ready was ever set and for OAuth servers (a token-less probe sees HTML/401).
             if (config.get("transport") != "sse" and not config.get("skip_preflight")
-                    and not self._ready.is_set() and self._auth_type != "oauth"):
+                    and not self._ready.is_set() and self._auth_type not in {"oauth", "client_credentials"}):
                 await self._preflight_content_type(
                     config["url"], headers=dict(config.get("headers") or {}),
                     ssl_verify=config.get("ssl_verify", True),

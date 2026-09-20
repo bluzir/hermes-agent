@@ -30,6 +30,13 @@ def _make_schema(name="test_tool"):
     }
 
 
+def test_non_utf8_python_file_does_not_abort_tool_discovery(tmp_path):
+    module = tmp_path / "._appledouble.py"
+    module.write_bytes(b"registry.register(\xff)")
+
+    assert _module_registers_tools(module) is False
+
+
 class TestRegisterAndDispatch:
     def test_register_and_dispatch(self):
         reg = ToolRegistry()

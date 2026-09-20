@@ -629,9 +629,13 @@ def _get_env_config() -> Dict[str, Any]:
         docker_volumes = _parse_env_var("TERMINAL_DOCKER_VOLUMES", "[]", json.loads, "valid JSON")
         docker_env = _parse_env_var("TERMINAL_DOCKER_ENV", "{}", json.loads, "valid JSON")
         docker_extra_args = _parse_env_var("TERMINAL_DOCKER_EXTRA_ARGS", "[]", json.loads, "valid JSON")
+        credential_mount_allowlist = _parse_env_var(
+            "TERMINAL_CREDENTIAL_MOUNT_ALLOWLIST", "[]", json.loads, "valid JSON"
+        )
         docker_shm_size = _tenv("TERMINAL_DOCKER_SHM_SIZE", "1g")
     else:
         docker_forward_env, docker_volumes, docker_env, docker_extra_args, docker_shm_size = [], [], {}, [], "1g"
+        credential_mount_allowlist = []
 
     cwd, host_cwd = _resolve_config_cwd(env_type, mount_docker_cwd)
 
@@ -670,6 +674,9 @@ def _get_env_config() -> Dict[str, Any]:
         "docker_run_as_host_user": _tenv_bool("TERMINAL_DOCKER_RUN_AS_HOST_USER", "false"),
         "docker_snap_compat": _tenv_bool("TERMINAL_DOCKER_SNAP_COMPAT", "false"),
         "docker_network": _tenv_bool("TERMINAL_DOCKER_NETWORK", "true"),
+        "credential_mount_policy": _tenv("TERMINAL_CREDENTIAL_MOUNT_POLICY", "all"),
+        "credential_mount_allowlist": credential_mount_allowlist,
+        "cache_mount_policy": _tenv("TERMINAL_CACHE_MOUNT_POLICY", "all"),
         "docker_extra_args": docker_extra_args,
         "docker_shm_size": docker_shm_size,
         # Cross-process reuse: attach to a labeled container at startup

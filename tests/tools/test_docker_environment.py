@@ -52,6 +52,9 @@ def _make_dummy_env(**kwargs):
         auto_mount_cwd=kwargs.get("auto_mount_cwd", False),
         env=kwargs.get("env"),
         run_as_host_user=kwargs.get("run_as_host_user", False),
+        credential_mount_policy=kwargs.get("credential_mount_policy", "all"),
+        credential_mount_allowlist=kwargs.get("credential_mount_allowlist", []),
+        cache_mount_policy=kwargs.get("cache_mount_policy", "all"),
         extra_args=kwargs.get("extra_args", []),
         persist_across_processes=kwargs.get("persist_across_processes", True),
         shared_container_key=kwargs.get("shared_container_key", ""),
@@ -1566,6 +1569,67 @@ def test_credential_mount_skipped_when_source_missing(monkeypatch, tmp_path, cap
         "source not found" in rec.getMessage()
         for rec in caplog.records
     )
+
+
+@pytest.mark.parametrize(
+    ("policy", "allowlist", "expected"),
+    [
+        ("all", [], True),
+        ("none", [], False),
+        ("allowlist", ["/root/.hermes/allowed.json"], True),
+        ("allowlist", ["/root/.hermes/other.json"], False),
+        ("invalid", [], False),
+    ],
+)
+def test_credential_mount_policy_is_enforced(
+    monkeypatch, tmp_path, policy, allowlist, expected
+):
+    credential = tmp_path / "allowed.json"
+    credential.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(docker_env, "find_docker", lambda: "/usr/bin/docker")
+    calls = _mock_subprocess_run(monkeypatch)
+    monkeypatch.setattr(
+        "tools.credential_files.get_credential_file_mounts",
+        lambda: [{
+            "host_path": str(credential),
+            "container_path": "/root/.hermes/allowed.json",
+        }],
+    )
+    monkeypatch.setattr("tools.credential_files.get_skills_directory_mount", lambda: [])
+    monkeypatch.setattr("tools.credential_files.get_cache_directory_mounts", lambda: [])
+
+    _make_dummy_env(
+        credential_mount_policy=policy,
+        credential_mount_allowlist=allowlist,
+    )
+
+    run_call = next(
+        call for call in calls
+        if isinstance(call[0], list) and len(call[0]) >= 2 and call[0][1] == "run"
+    )
+    mounted = f"{credential}:/root/.hermes/allowed.json:ro" in run_call[0]
+    assert mounted is expected
+
+
+def test_cache_mount_policy_none_is_enforced(monkeypatch, tmp_path):
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    monkeypatch.setattr(docker_env, "find_docker", lambda: "/usr/bin/docker")
+    calls = _mock_subprocess_run(monkeypatch)
+    monkeypatch.setattr("tools.credential_files.get_credential_file_mounts", lambda: [])
+    monkeypatch.setattr("tools.credential_files.get_skills_directory_mount", lambda: [])
+    monkeypatch.setattr(
+        "tools.credential_files.get_cache_directory_mounts",
+        lambda: [{"host_path": str(cache), "container_path": "/root/.cache/hermes"}],
+    )
+
+    _make_dummy_env(cache_mount_policy="none")
+
+    run_call = next(
+        call for call in calls
+        if isinstance(call[0], list) and len(call[0]) >= 2 and call[0][1] == "run"
+    )
+    assert f"{cache}:/root/.cache/hermes:ro" not in run_call[0]
 
 
 # ── s6-overlay /init image handling (issue #34628) ────────────────

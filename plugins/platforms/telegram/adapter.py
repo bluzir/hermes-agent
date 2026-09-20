@@ -6093,12 +6093,115 @@ class TelegramAdapter(BasePlatformAdapter):
                     return candidate
         return default
 
+    def _extract_video_audio_track_bytes(self, video_bytes: bytes, video_ext: str = ".mp4") -> Optional[bytes]:
+        """HERMES-OPS VIDEO-AUDIO FALLBACK v2.
+
+        Extract the audio track from an oversized inbound video as MP3 bytes so
+        STT can transcribe what was *said*. A video over the inbound-media cap
+        can't be cached and can't reach the vision API (50 MB base64 cap)
+        anyway. Returns None when the video has no audio stream or ffmpeg is
+        unavailable/fails (the caller then surfaces the honest "too large"
+        error).
+        """
+        import os as _os
+        import shutil as _shutil
+        import subprocess as _subprocess
+        import tempfile as _tempfile
+
+        ffmpeg = _shutil.which("ffmpeg")
+        if not ffmpeg:
+            logger.warning("[Telegram] ffmpeg unavailable; cannot extract audio from oversized video")
+            return None
+        if not video_ext or not video_ext.startswith("."):
+            video_ext = ".mp4"
+        tmp_in = None
+        tmp_out = None
+        try:
+            with _tempfile.NamedTemporaryFile(suffix=video_ext, delete=False) as _f:
+                _f.write(video_bytes)
+                tmp_in = _f.name
+            tmp_out = tmp_in + ".mp3"
+            proc = _subprocess.run(
+                [
+                    ffmpeg, "-nostdin", "-y", "-i", tmp_in,
+                    "-vn", "-map", "0:a:0",
+                    "-acodec", "libmp3lame", "-b:a", "128k",
+                    tmp_out,
+                ],
+                capture_output=True,
+                timeout=600,
+            )
+            if proc.returncode != 0 or not _os.path.exists(tmp_out) or _os.path.getsize(tmp_out) == 0:
+                _tail = proc.stderr.decode("utf-8", "replace")[-600:] if proc.stderr else ""
+                logger.warning(
+                    "[Telegram] ffmpeg audio extraction failed (rc=%s): %s",
+                    proc.returncode, _tail,
+                )
+                return None
+            with open(tmp_out, "rb") as _af:
+                return _af.read()
+        except Exception as _exc:  # noqa: BLE001 -- fallback must never crash the handler
+            logger.warning("[Telegram] Audio-track extraction error: %s", _exc, exc_info=True)
+            return None
+        finally:
+            for _p in (tmp_in, tmp_out):
+                if _p:
+                    try:
+                        _os.remove(_p)
+                    except OSError:
+                        pass
+
+    async def _route_oversized_video_as_audio(self, source: Any, event: MessageEvent, ext: str) -> bool:
+        """Download an oversized video, extract its audio track and dispatch it as audio for STT.
+
+        Returns True when the event was dispatched (audio extracted) and the
+        caller must return; False to fall back to the stock oversized error.
+        """
+        import asyncio as _asyncio
+
+        try:
+            file_obj = await source.get_file()
+            video_bytes = bytes(await file_obj.download_as_bytearray())
+            if ext not in SUPPORTED_VIDEO_TYPES:
+                ext = self._ext_from_path(
+                    getattr(file_obj, "file_path", None), SUPPORTED_VIDEO_TYPES, ".mp4"
+                )
+            audio_bytes = await _asyncio.to_thread(
+                self._extract_video_audio_track_bytes, video_bytes, ext
+            )
+            if not audio_bytes:
+                return False
+            cached_path = await cache_audio_from_bytes_async(audio_bytes, ext=".mp3")
+            event.media_urls = [cached_path]
+            event.media_types = ["audio/mpeg"]
+            event.message_type = MessageType.AUDIO
+            event.text = self._append_observed_note(
+                event.text,
+                f"[The video was too large to process in full "
+                f"({len(video_bytes) // (1024 * 1024)} MB); its audio track was "
+                f"extracted and will be transcribed.]",
+            )
+            logger.info(
+                "[Telegram] Oversized video (%s bytes); extracted audio track to %s",
+                len(video_bytes), cached_path,
+            )
+            await self.handle_message(event)
+            return True
+        except Exception as exc:  # noqa: BLE001 -- fallback must never crash the handler
+            logger.warning(
+                "[Telegram] Oversized-video audio fallback failed: %s",
+                _redact_telegram_error_text(exc), exc_info=True,
+            )
+            return False
+
     async def _cache_inbound_av(self, msg, event: MessageEvent, source: Any, label: str, kind: str, ext: str, mime: str) -> bool:
         """Download a voice/audio/video attachment into the local cache. Returns True when the event was
         already dispatched (oversized attachment), so the caller must return."""
         try:
             allowed, note = self._telegram_media_size_allowed(source, label)
             if not allowed:
+                if kind == "video" and await self._route_oversized_video_as_audio(source, event, ext):
+                    return True
                 event.text = self._append_observed_note(event.text, note or "")
                 logger.info("[Telegram] Skipped oversized user %s (size=%s)", kind, getattr(source, "file_size", None))
                 await self.handle_message(event)
@@ -6147,6 +6250,13 @@ class TelegramAdapter(BasePlatformAdapter):
             display = original_filename or doc_mime or ext or 'unknown'
             # Size check before the image branch so image documents can't bypass the limit.
             if not doc.file_size or doc.file_size > self._max_doc_bytes:
+                _oversized_video_ext = ext
+                if _oversized_video_ext not in SUPPORTED_VIDEO_TYPES and (doc.mime_type or "").lower() in SUPPORTED_VIDEO_TYPES.values():
+                    _oversized_video_ext = {
+                        v: k for k, v in SUPPORTED_VIDEO_TYPES.items()
+                    }.get((doc.mime_type or "").lower(), "")
+                if _oversized_video_ext and await self._route_oversized_video_as_audio(doc, event, _oversized_video_ext):
+                    return True
                 logger.info("[Telegram] Document too large: %s bytes", doc.file_size)
                 return await self._dispatch_with_text(
                     event, f"The document is too large or its size could not be verified. Maximum: {self._max_doc_bytes // (1024 * 1024)} MB.")

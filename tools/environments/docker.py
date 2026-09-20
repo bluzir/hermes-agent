@@ -84,6 +84,17 @@ def _normalize_env_dict(env: dict | None) -> dict[str, str]:
 _load_hermes_env_vars = load_hermes_env_vars
 
 
+def _normalize_mount_policy(value: object, *, allowed: set[str], label: str) -> str:
+    """Return a valid mount policy, failing closed for invalid values."""
+    policy = value.strip().lower() if isinstance(value, str) else ""
+    if policy in allowed:
+        return policy
+    logger.warning(
+        "Invalid %s mount policy %r; refusing automatic mounts", label, value
+    )
+    return "none"
+
+
 # Docker label values must match [a-zA-Z0-9_.-] and stay <=63 chars to round-trip
 # through `docker ps --filter label=key=value`.
 _LABEL_VALUE_OK_RE = re.compile(r"[^A-Za-z0-9_.-]")
@@ -440,7 +451,12 @@ _RO_MOUNT_SOURCES = (
     ("get_cache_directory_mounts", False, "cache dir"))
 
 
-def _readonly_skill_mount_args() -> list[str]:
+def _readonly_skill_mount_args(
+    *,
+    credential_mount_policy: str = "all",
+    credential_mount_allowlist: Optional[set[str]] = None,
+    cache_mount_policy: str = "all",
+) -> list[str]:
     """``-v host:container:ro`` args for credential files, skill dirs and cache dirs. Read-only so the
     container can authenticate/read but never modify host state. Missing or wrong-kind sources are
     skipped with a warning (Docker-in-Docker auto-creates a missing file source as a directory,
@@ -449,7 +465,17 @@ def _readonly_skill_mount_args() -> list[str]:
     try:
         import tools.credential_files as cf
         for getter, expects_file, noun in _RO_MOUNT_SOURCES:
+            if getter == "get_credential_file_mounts" and credential_mount_policy == "none":
+                continue
+            if getter == "get_cache_directory_mounts" and cache_mount_policy == "none":
+                continue
             for entry in getattr(cf, getter)():
+                if (
+                    getter == "get_credential_file_mounts"
+                    and credential_mount_policy == "allowlist"
+                    and entry["container_path"] not in (credential_mount_allowlist or set())
+                ):
+                    continue
                 src = Path(entry["host_path"])
                 if expects_file:
                     problem = ("source is a directory (likely Docker-in-Docker auto-creation)" if src.is_dir()
@@ -510,6 +536,9 @@ class DockerEnvironment(BaseEnvironment):
         host_cwd: Optional[str] = None,
         auto_mount_cwd: bool = False,
         run_as_host_user: bool = False,
+        credential_mount_policy: str = "all",
+        credential_mount_allowlist: list[str] | None = None,
+        cache_mount_policy: str = "all",
         extra_args: list = None,
         persist_across_processes: bool = True,
         shm_size: str = _DEFAULT_SHM_SIZE,
@@ -526,6 +555,15 @@ class DockerEnvironment(BaseEnvironment):
         self._task_id = task_id
         self._forward_env = _normalize_forward_env_names(forward_env)
         self._env = _normalize_env_dict(env)
+        self._credential_mount_policy = _normalize_mount_policy(
+            credential_mount_policy, allowed={"all", "allowlist", "none"}, label="credential"
+        )
+        self._credential_mount_allowlist = {
+            path for path in (credential_mount_allowlist or []) if isinstance(path, str) and path
+        }
+        self._cache_mount_policy = _normalize_mount_policy(
+            cache_mount_policy, allowed={"all", "none"}, label="cache"
+        )
         self._init_unset_passthrough_names: tuple[str, ...] = ()
         self._container_id: Optional[str] = None
         self._init_env_values: dict[str, str] = {}
@@ -540,7 +578,11 @@ class DockerEnvironment(BaseEnvironment):
 
         resource_args = self._resource_args(image, cpu, memory, disk, network, shm_size, extra_args)
         volume_args, writable_args = self._mount_args(volumes, host_cwd, auto_mount_cwd, task_id)
-        volume_args.extend(_readonly_skill_mount_args())
+        volume_args.extend(_readonly_skill_mount_args(
+            credential_mount_policy=self._credential_mount_policy,
+            credential_mount_allowlist=self._credential_mount_allowlist,
+            cache_mount_policy=self._cache_mount_policy,
+        ))
         egress_label, egress_volume_args, egress_host_args, env_args, validated_extra = (
             self._egress_and_env_args(extra_args))
         volume_args.extend(egress_volume_args)

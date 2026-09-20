@@ -521,6 +521,41 @@ class TestValidateAudioFileEdgeCases:
 # ============================================================================
 
 class TestTranscribeAudioDispatch:
+    def test_configured_provider_chain_uses_first_success(self, sample_ogg):
+        config = {"enabled": True, "provider": "xai", "fallback_providers": ["groq", "local"]}
+        attempts = [
+            {"success": False, "transcript": "", "error": "credits blocked"},
+            {"success": True, "transcript": "fallback transcript", "provider": "groq"},
+        ]
+        with patch("tools.transcription_tools._load_stt_config", return_value=config), \
+             patch("tools.transcription_tools.is_stt_enabled", return_value=True), \
+             patch("tools.transcription_tools._transcribe_audio_once", side_effect=attempts) as once:
+            from tools.transcription_tools import transcribe_audio
+
+            result = transcribe_audio(sample_ogg, source="gateway")
+
+        assert result["success"] is True
+        assert result["transcript"] == "fallback transcript"
+        assert result["provider_chain_note"] == "primary 'xai' unavailable; used 'groq'"
+        assert [call.kwargs["provider_override"] for call in once.call_args_list] == ["xai", "groq"]
+
+    def test_duplicate_and_empty_fallbacks_are_not_retried(self, sample_ogg):
+        config = {
+            "enabled": True,
+            "provider": "xai",
+            "fallback_providers": ["", "xai", "groq", "groq"],
+        }
+        failed = {"success": False, "transcript": "", "error": "down"}
+        with patch("tools.transcription_tools._load_stt_config", return_value=config), \
+             patch("tools.transcription_tools.is_stt_enabled", return_value=True), \
+             patch("tools.transcription_tools._transcribe_audio_once", return_value=failed) as once:
+            from tools.transcription_tools import transcribe_audio
+
+            result = transcribe_audio(sample_ogg)
+
+        assert [call.kwargs["provider_override"] for call in once.call_args_list] == ["xai", "groq"]
+        assert "xai: down | groq: down" in result["provider_chain_note"]
+
     def test_oversized_local_file_reaches_dispatcher(self, oversized_wav):
         with patch("tools.transcription_tools._load_stt_config", return_value={"provider": "local"}), \
              patch("tools.transcription_tools._get_provider", return_value="local"), \

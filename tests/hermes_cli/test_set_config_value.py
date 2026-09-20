@@ -501,6 +501,7 @@ class TestValidateConfigKey:
         "platforms.discord.enabled",
         "gateway.platforms.my_platform.extra.token",
         "approvals.mode",
+        "tool_budget.mcp_result_size_chars",
     ])
     def test_known_keys_pass(self, key):
         from hermes_cli.config import _validate_config_key

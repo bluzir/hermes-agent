@@ -389,7 +389,11 @@ def _read_block_error(file_path: str) -> Optional[Dict[str, Any]]:
 
 
 def _transcribe_prepared_audio(
-    file_path: str, model: Optional[str] = None, source: Optional[str] = None) -> Dict[str, Any]:
+    file_path: str,
+    model: Optional[str] = None,
+    source: Optional[str] = None,
+    provider_override: Optional[str] = None,
+) -> Dict[str, Any]:
     """Transcribe a validated audio file with the configured STT provider. ``model`` overrides the
     config default; ``source`` is a caller-surface label (``"gateway"``, ``"voice_mode"``) forwarded
     to the ``pre_transcription`` hook only."""
@@ -401,7 +405,16 @@ def _transcribe_prepared_audio(
     stt_config = _load_stt_config()
     if not is_stt_enabled(stt_config):
         return _error_result("STT is disabled in config.yaml (stt.enabled: false).")
-    provider = _get_provider(stt_config)
+    # HERMES-OPS STT-CHAIN PATCH v2: honour an explicit provider_override
+    # (used by the fallback wrapper) while reusing every availability check
+    # in _get_provider (e.g. local -> local_command when faster-whisper is
+    # absent).
+    if provider_override is not None:
+        _forced_cfg = dict(stt_config)
+        _forced_cfg["provider"] = provider_override
+        provider = _get_provider(_forced_cfg)
+    else:
+        provider = _get_provider(stt_config)
     if not _is_local_stt_provider(provider, stt_config):
         error = _validate_audio_file_size(Path(file_path))
         if error:
@@ -502,8 +515,81 @@ def _no_provider_error(provider: str, stt_config: Dict[str, Any]) -> Dict[str, A
         "or OPENAI_API_KEY for the OpenAI Whisper API.")
 
 
+# --- HERMES-OPS STT-CHAIN PATCH v2 (vendored: patches/hermes-stt-fallback) ---
+# Provider fallback so voice STT survives the primary provider being down
+# (xAI API spending-limit 403, revoked OAuth token, etc). Tries stt.provider,
+# then each stt.fallback_providers entry in order; first success wins and is
+# annotated with provider_chain_note. No fallback_providers => unchanged
+# single-provider behaviour.
 def transcribe_audio(
-    file_path: str, model: Optional[str] = None, source: Optional[str] = None) -> Dict[str, Any]:
+    file_path: str,
+    model: Optional[str] = None,
+    source: Optional[str] = None,
+) -> Dict[str, Any]:
+    stt_config = _load_stt_config()
+    if not is_stt_enabled(stt_config):
+        return _transcribe_audio_once(file_path, model, source)
+
+    primary = stt_config.get("provider")
+    fallbacks = stt_config.get("fallback_providers") or []
+    chain = []
+    for prov in [primary] + list(fallbacks):
+        if prov and prov not in chain:
+            chain.append(prov)
+
+    # No usable fallback configured -> preserve stock single-provider behaviour.
+    if len(chain) <= 1:
+        return _transcribe_audio_once(file_path, model, source)
+
+    last_result = None
+    errors = []
+    for idx, prov in enumerate(chain):
+        result = _transcribe_audio_once(
+            file_path, model, source, provider_override=prov
+        )
+        if isinstance(result, dict) and result.get("success"):
+            if idx > 0:
+                result = dict(result)
+                result["provider_chain_note"] = (
+                    "primary '%s' unavailable; used '%s'" % (chain[0], prov)
+                )
+                try:
+                    logger.warning(
+                        "STT chain: primary '%s' failed, succeeded via fallback '%s'",
+                        chain[0],
+                        prov,
+                    )
+                except Exception:
+                    pass
+            return result
+        last_result = result
+        err = str(result.get("error") or "") if isinstance(result, dict) else ""
+        errors.append("%s: %s" % (prov, err[:200]))
+        try:
+            logger.warning("STT chain: provider '%s' failed: %s", prov, err[:200])
+        except Exception:
+            pass
+
+    if isinstance(last_result, dict):
+        last_result = dict(last_result)
+        last_result["provider_chain_note"] = (
+            "all STT providers failed: " + " | ".join(errors)
+        )
+        return last_result
+    return {
+        "success": False,
+        "transcript": "",
+        "error": "All STT providers failed: " + " | ".join(errors),
+    }
+# --- END HERMES-OPS STT-CHAIN PATCH v2 ---
+
+
+def _transcribe_audio_once(
+    file_path: str,
+    model: Optional[str] = None,
+    source: Optional[str] = None,
+    provider_override: Optional[str] = None,
+) -> Dict[str, Any]:
     """Validate, preprocess supported inputs, and dispatch transcription. ``source`` is a caller-surface
     label (``"gateway"``, ``"voice_mode"``) forwarded to the ``pre_transcription`` hook only."""
     # Secret-store refusal runs before ANY validation so the error names the real reason.
@@ -521,7 +607,8 @@ def transcribe_audio(
         return prep_error or _error_result("Audio preprocessing did not produce a file for transcription.")
     try:
         return (_validate_audio_file(prepared_path, enforce_size_limit=False)
-                or _transcribe_prepared_audio(prepared_path, model, source))
+                or _transcribe_prepared_audio(
+                    prepared_path, model, source, provider_override=provider_override))
     finally:
         if cleanup_dir:
             shutil.rmtree(cleanup_dir, ignore_errors=True)

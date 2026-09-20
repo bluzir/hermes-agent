@@ -500,6 +500,13 @@ DEFAULT_CONFIG = {
     # 12-15K tokens). max_lines: max `limit` one read_file call may request before clamping.
     # max_line_length: per-line cap in read_file's line-numbered view (chars).
     "tool_output": {"max_bytes": 50000, "max_lines": 2000, "max_line_length": 2000},
+
+    # Persistence threshold for MCP tool results. The runtime already reads
+    # this block in tools/budget_config.py; declaring it in DEFAULT_CONFIG also
+    # makes the key valid for the native `hermes config set` interface.
+    "tool_budget": {
+        "mcp_result_size_chars": 50_000,
+    },
     # Tool loop guardrails nudge models that repeat failed/non-progressing tool calls. Soft warnings
     # are always on; hard stops are opt-in so interactive sessions keep flowing.
     "tool_loop_guardrails": {
