@@ -1,46 +1,36 @@
-FROM nousresearch/hermes-agent@sha256:e0df6adebddf29b91112aefc999d4aaf6846c9eb544faca5672a16a13590ff79
+FROM nousresearch/hermes-agent@sha256:99641e57ec762c59e54cb44aa6746b7fc68c18b3c5ddb088af54234c613d9294
 
 ARG HERMES_FLEET_REVISION
 
-LABEL org.opencontainers.image.base.name="docker.io/nousresearch/hermes-agent:v2026.8.27" \
-      org.opencontainers.image.base.digest="sha256:e0df6adebddf29b91112aefc999d4aaf6846c9eb544faca5672a16a13590ff79" \
+LABEL org.opencontainers.image.base.name="docker.io/nousresearch/hermes-agent:v2026.9.14" \
+      org.opencontainers.image.base.digest="sha256:99641e57ec762c59e54cb44aa6746b7fc68c18b3c5ddb088af54234c613d9294" \
       org.opencontainers.image.source="https://github.com/bluzir/hermes-agent" \
-      org.opencontainers.image.version="0.20.6" \
+      org.opencontainers.image.version="0.21.3" \
       org.opencontainers.image.revision="${HERMES_FLEET_REVISION}" \
       ai.kuklev.hermes.fleet-runtime="true"
 
 COPY plugins/platforms/telegram/adapter.py /opt/hermes/plugins/platforms/telegram/adapter.py
-COPY agent/context_compressor.py /opt/hermes/agent/context_compressor.py
-COPY agent/conversation_compression.py /opt/hermes/agent/conversation_compression.py
-COPY gateway/run.py /opt/hermes/gateway/run.py
 COPY hermes_cli/config_defaults.py /opt/hermes/hermes_cli/config_defaults.py
-COPY run_agent.py /opt/hermes/run_agent.py
-COPY tools/browser_tool.py /opt/hermes/tools/browser_tool.py
-COPY tools/code_execution_tool.py /opt/hermes/tools/code_execution_tool.py
 COPY tools/environments/docker.py /opt/hermes/tools/environments/docker.py
-COPY tools/file_tools.py /opt/hermes/tools/file_tools.py
 COPY tools/mcp_client_credentials.py /opt/hermes/tools/mcp_client_credentials.py
-COPY tools/mcp_tool.py /opt/hermes/tools/mcp_tool.py
+COPY tools/mcp_tool_server_run.py /opt/hermes/tools/mcp_tool_server_run.py
+COPY tools/mcp_tool_transport.py /opt/hermes/tools/mcp_tool_transport.py
 COPY tools/registry.py /opt/hermes/tools/registry.py
 COPY tools/terminal_tool.py /opt/hermes/tools/terminal_tool.py
+COPY tools/terminal_tool_backends.py /opt/hermes/tools/terminal_tool_backends.py
 COPY tools/transcription_tools.py /opt/hermes/tools/transcription_tools.py
 
 RUN test -n "${HERMES_FLEET_REVISION}" \
     && /opt/hermes/.venv/bin/python -m py_compile \
         /opt/hermes/plugins/platforms/telegram/adapter.py \
-        /opt/hermes/agent/context_compressor.py \
-        /opt/hermes/agent/conversation_compression.py \
-        /opt/hermes/gateway/run.py \
         /opt/hermes/hermes_cli/config_defaults.py \
-        /opt/hermes/run_agent.py \
-        /opt/hermes/tools/browser_tool.py \
-        /opt/hermes/tools/code_execution_tool.py \
         /opt/hermes/tools/environments/docker.py \
-        /opt/hermes/tools/file_tools.py \
         /opt/hermes/tools/mcp_client_credentials.py \
-        /opt/hermes/tools/mcp_tool.py \
+        /opt/hermes/tools/mcp_tool_server_run.py \
+        /opt/hermes/tools/mcp_tool_transport.py \
         /opt/hermes/tools/registry.py \
         /opt/hermes/tools/terminal_tool.py \
+        /opt/hermes/tools/terminal_tool_backends.py \
         /opt/hermes/tools/transcription_tools.py \
     && HERMES_FLEET_REVISION="${HERMES_FLEET_REVISION}" /opt/hermes/.venv/bin/python -c \
         'import json, os, pathlib; marker = pathlib.Path("/etc/hermes/image-provenance.json"); payload = json.loads(marker.read_text(encoding="utf-8")); payload.update({"deployment_kind": "derived-image", "image": "bluzir/hermes-agent-fleet", "revision": os.environ["HERMES_FLEET_REVISION"]}); marker.chmod(0o644); marker.write_text(json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8"); marker.chmod(0o444)'

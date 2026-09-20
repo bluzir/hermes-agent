@@ -293,6 +293,32 @@ class TestVideoDownloadBlock:
         assert os.path.exists(event.media_urls[0])
         assert event.media_types == [SUPPORTED_VIDEO_TYPES[".mp4"]]
 
+    @pytest.mark.asyncio
+    async def test_oversized_video_routes_extracted_audio_to_stt(self, adapter):
+        file_obj = _make_file_obj(b"oversized-video")
+        file_obj.file_path = "videos/clip.mp4"
+        msg = _make_message()
+        msg.video = _make_video(file_obj)
+        msg.video.file_size = len(b"oversized-video")
+        adapter._max_doc_bytes = 8
+        adapter._extract_video_audio_track_bytes = MagicMock(return_value=b"mp3bytes")
+
+        with patch(
+            "plugins.platforms.telegram.adapter.cache_audio_from_bytes_async",
+            new=AsyncMock(return_value="/tmp/extracted.mp3"),
+        ) as cache_audio:
+            await adapter._handle_media_message(_make_update(msg), MagicMock())
+
+        event = adapter.handle_message.call_args[0][0]
+        assert event.message_type == MessageType.AUDIO
+        assert event.media_urls == ["/tmp/extracted.mp3"]
+        assert event.media_types == ["audio/mpeg"]
+        assert "audio track was extracted" in event.text
+        adapter._extract_video_audio_track_bytes.assert_called_once_with(
+            b"oversized-video", ".mp4"
+        )
+        cache_audio.assert_awaited_once()
+
 
 # ---------------------------------------------------------------------------
 # TestMediaGroups — media group (album) buffering

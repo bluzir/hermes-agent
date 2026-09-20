@@ -106,6 +106,7 @@ async def test_mcp_server_http_path_builds_client_credentials_auth(monkeypatch):
 def test_run_skips_unauthenticated_preflight_for_client_credentials(monkeypatch):
     """A protected MCP endpoint must authenticate before its first request."""
     import tools.mcp_tool as mcp_tool
+    import tools.mcp_tool_server_run as server_run
 
     preflight_calls = []
 
@@ -115,7 +116,7 @@ def test_run_skips_unauthenticated_preflight_for_client_credentials(monkeypatch)
     async def fake_run_http(self, config):
         raise asyncio.CancelledError()
 
-    monkeypatch.setattr(mcp_tool, "_validate_remote_mcp_url", lambda name, url: None)
+    monkeypatch.setattr(server_run._errors, "_validate_remote_mcp_url", lambda name, url: None)
     monkeypatch.setattr(mcp_tool.MCPServerTask, "_preflight_content_type", fake_preflight)
     monkeypatch.setattr(mcp_tool.MCPServerTask, "_run_http", fake_run_http)
 
